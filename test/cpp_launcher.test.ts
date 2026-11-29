@@ -120,6 +120,26 @@ test('Native C++ source files are present and contain core Minecraft launch logi
   assert.ok(launcherMain.includes('WM_SYSCOMMAND') && launcherMain.includes('SC_CLOSE'), 'Closing a rename prompt must re-enable the launcher instead of hanging it');
 });
 
+test('Native create, rename, and Microsoft sign-in dialogs are actionable modal forms', () => {
+  const launcherMain = fs.readFileSync('src/cpp/launcher_main.cpp', 'utf8');
+
+  assert.ok(launcherMain.includes('PromptNewContainer') && launcherMain.includes('context.versions = g_versions'),
+    'The create-container dialog must offer every version supported by the launcher');
+  assert.ok(launcherMain.includes('context.loaders = g_loaders') &&
+            launcherMain.includes('IDC_MODAL_CONTAINER_VERSION') &&
+            launcherMain.includes('IDC_MODAL_CONTAINER_LOADER'),
+    'Minecraft version and loader must be separate controls, including Vanilla');
+  assert.ok(launcherMain.includes('ModalWindowProc') && launcherMain.includes('case WM_COMMAND') &&
+            launcherMain.includes('if (controlId == IDOK)') && launcherMain.includes('if (controlId == IDCANCEL)'),
+    'OK and Cancel must be handled by the modal window procedure rather than left to DefWindowProc');
+  assert.ok(launcherMain.includes('WM_SYSCOMMAND') && launcherMain.includes('SC_CLOSE') &&
+            launcherMain.includes('RunModalMessageLoop') && launcherMain.includes('EnableWindow(parent, TRUE)'),
+    'The close button, Escape, and Cancel must all release the modal parent window');
+  assert.ok(launcherMain.includes('g_microsoftLoginAttempted.store(true)') &&
+            launcherMain.includes('ownership have both been verified successfully'),
+    'Selecting Microsoft sign-in must not discard offline mode before account verification succeeds');
+});
+
 test('Native launcher keeps catalog state on the UI thread and prepares a complete Fabric/LWJGL runtime', () => {
   const launcherMain = fs.readFileSync('src/cpp/launcher_main.cpp', 'utf8');
   const mcLauncher = fs.readFileSync('src/cpp/minecraft_launcher.cpp', 'utf8');
@@ -141,10 +161,114 @@ test('Native launcher keeps catalog state on the UI thread and prepares a comple
     'Blocked Fabric Maven downloads must use a SHA-1-verified mirror for 1.20.1 intermediary');
   assert.ok(!mcLauncher.includes('fabric-loader-0.16.9.jar'),
     'Obsolete Fabric Loader 0.16.9 must not be selected for launch');
-  assert.ok(mcLauncher.includes('ExtractWindowsNatives') && mcLauncher.includes('ExtractNativeArchive'),
-    'LWJGL native classifier archives must be extracted before Java starts');
+  assert.ok(mcLauncher.includes('ExtractWindowsNatives') &&
+            mcLauncher.includes('ExtractNativeArchive') &&
+            mcLauncher.includes('IsWindowsNativeArchivePath(lib.path)') &&
+            mcLauncher.includes('Selected Windows x64 archive'),
+    'Windows x64 native JARs must be selected by classifier path, including metadata entries not flagged as native archives');
   assert.ok(mcLauncher.includes('lowerName.find(L"-natives-")') && mcLauncher.includes('MemoryUtil'),
     'Native archives must be excluded from the Java classpath so LWJGL classes remain available');
+});
+
+test('Mojang metadata parser preserves Windows x64 native classifiers across artifact parsing and deduplication', () => {
+  const mcLauncher = fs.readFileSync('src/cpp/minecraft_launcher.cpp', 'utf8');
+  const addStart = mcLauncher.indexOf('static void AddLibraryDownload(');
+  const parseStart = mcLauncher.indexOf('static std::vector<VersionLibInfo> ParseLibrariesFromJson(');
+  const nativePathStart = mcLauncher.indexOf('static bool IsNativeArchivePath(');
+  const windowsPathStart = mcLauncher.indexOf('static bool IsWindowsNativeArchivePath(');
+  const extractStart = mcLauncher.indexOf('static bool ExtractWindowsNatives(');
+  const add = mcLauncher.slice(addStart, parseStart);
+  const parserEnd = mcLauncher.indexOf('static std::wstring EscapePowerShellLiteral(', parseStart);
+  const parser = mcLauncher.slice(parseStart, parserEnd);
+  const nativePath = mcLauncher.slice(nativePathStart, windowsPathStart);
+  const windowsPathEnd = mcLauncher.indexOf('static void AddLibraryDownload(', windowsPathStart);
+  const windowsPath = mcLauncher.slice(windowsPathStart, windowsPathEnd);
+  const extractEnd = mcLauncher.indexOf('static std::vector<VersionLibInfo> GetStandardFallbackLibraries(', extractStart);
+  const extract = mcLauncher.slice(extractStart, extractEnd);
+
+  assert.ok(addStart >= 0 && parseStart > addStart && nativePathStart >= 0 &&
+            windowsPathStart > nativePathStart && extractStart >= 0,
+    'The metadata parser, native-path classifiers, and extraction routine must be present');
+  assert.ok(add.includes('isNativeArchive || IsNativeArchivePath(widePath)') &&
+            add.includes('existing.isNativeArchive = existing.isNativeArchive || nativeArchive'),
+    'Native paths must be classified even when represented as artifacts and remain native after duplicate-path merging');
+  assert.ok(nativePath.includes('name.find(L"-natives-")') && nativePath.includes('L".jar"'),
+    'The parser must detect native JARs from their Maven classifier paths');
+  assert.ok(parser.includes('IsWindowsNativeArchivePath(wideClassifierPath)') &&
+            parser.includes('AddLibraryDownload(result, seenPaths, classifierDownload, true)'),
+    'Windows x64 classifiers must be discovered from downloads.classifiers even without natives.windows metadata');
+  assert.ok(windowsPath.includes('suffix == L".jar"') &&
+            windowsPath.includes('suffix == L"-64.jar"') &&
+            !windowsPath.includes('suffix == L"-arm64.jar"'),
+    'Only the x64 Windows classifier variants should be selected, not ARM64 or x86 archives');
+  assert.ok(extract.includes('IsWindowsNativeArchivePath(lib.path)') &&
+            extract.includes('Selected Windows x64 archive'),
+    'Native extraction must process the discovered Windows x64 JARs instead of relying solely on metadata flags');
+
+  const artifact = (relativePath: string) => ({
+    path: relativePath,
+    sha1: '0123456789abcdef0123456789abcdef01234567',
+    url: `https://libraries.minecraft.net/${relativePath}`,
+  });
+  const metadataFixture = {
+    libraries: [
+      {
+        name: 'org.lwjgl:lwjgl:3.3.1',
+        downloads: {
+          artifact: artifact('org/lwjgl/lwjgl/3.3.1/lwjgl-3.3.1.jar'),
+          classifiers: {
+            'natives-windows': artifact('org/lwjgl/lwjgl/3.3.1/lwjgl-3.3.1-natives-windows.jar'),
+            'natives-windows-64': artifact('org/lwjgl/lwjgl/3.3.1/lwjgl-3.3.1-natives-windows-64.jar'),
+            'natives-windows-x86_64': artifact('org/lwjgl/lwjgl/3.3.1/lwjgl-3.3.1-natives-windows-x86_64.jar'),
+            'natives-windows-arm64': artifact('org/lwjgl/lwjgl/3.3.1/lwjgl-3.3.1-natives-windows-arm64.jar'),
+            'natives-windows-x86': artifact('org/lwjgl/lwjgl/3.3.1/lwjgl-3.3.1-natives-windows-x86.jar'),
+            'natives-linux': artifact('org/lwjgl/lwjgl/3.3.1/lwjgl-3.3.1-natives-linux.jar'),
+          },
+        },
+        natives: { windows: 'natives-windows' },
+      },
+      {
+        name: 'org.lwjgl:lwjgl-glfw:3.3.1',
+        // Regression case: a native archive represented as a plain artifact.
+        downloads: {
+          artifact: artifact('org/lwjgl/lwjgl-glfw/3.3.1/lwjgl-glfw-3.3.1-natives-windows.jar'),
+        },
+      },
+    ],
+  };
+  const metadataPaths = metadataFixture.libraries.flatMap((library) => [
+    ...(library.downloads.artifact ? [library.downloads.artifact.path] : []),
+    ...Object.values(library.downloads.classifiers ?? {}).map((download) => download.path),
+  ]);
+  const windowsX64 = metadataPaths.filter((entry) =>
+    /-natives-windows(?:-64|-x86_64)?\.jar$/i.test(entry));
+  assert.deepEqual(windowsX64, [
+    'org/lwjgl/lwjgl/3.3.1/lwjgl-3.3.1-natives-windows.jar',
+    'org/lwjgl/lwjgl/3.3.1/lwjgl-3.3.1-natives-windows-64.jar',
+    'org/lwjgl/lwjgl/3.3.1/lwjgl-3.3.1-natives-windows-x86_64.jar',
+    'org/lwjgl/lwjgl-glfw/3.3.1/lwjgl-glfw-3.3.1-natives-windows.jar',
+  ], 'A 1.20.1-style metadata fixture must select generic/64-bit Windows natives, including artifact paths, and reject other architectures');
+});
+
+test('Native ZIP extraction uses a compatible overwrite-safe API and rejects ZIP path traversal', () => {
+  const mcLauncher = fs.readFileSync('src/cpp/minecraft_launcher.cpp', 'utf8');
+  const extractStart = mcLauncher.indexOf('static bool ExtractNativeArchive(');
+  const extractEnd = mcLauncher.indexOf('static bool ExtractWindowsNatives(', extractStart);
+  assert.ok(extractStart >= 0 && extractEnd > extractStart,
+    'The PowerShell ZIP extraction helper must be present');
+  const extractor = mcLauncher.slice(extractStart, extractEnd);
+
+  assert.ok(extractor.includes('[Console]::OutputEncoding=[System.Text.Encoding]::UTF8') &&
+            extractor.includes('[System.IO.Compression.ZipFile]::OpenRead($archivePath)') &&
+            extractor.includes('[System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry,$target)'),
+    'Native JARs must be opened and extracted entry-by-entry using .NET overloads supported by Windows PowerShell');
+  assert.ok(extractor.includes('[System.IO.File]::Delete($target)') &&
+            extractor.includes('$entryPath.StartsWith($prefix,[System.StringComparison]::OrdinalIgnoreCase)') &&
+            extractor.includes('[System.IO.Path]::GetFileName($entry.FullName)') &&
+            extractor.includes('DLL entries='),
+    'Existing entries must be replaced, ZIP-slip paths rejected, DLLs flattened into java.library.path, and archive counts logged');
+  assert.ok(!extractor.includes(']::ExtractToDirectory(') && !extractor.includes("',$true)"),
+    'Do not pass the unsupported overwrite Boolean to ExtractToDirectory');
 });
 
 test('Native launcher uses valid Mojang metadata, a verified client JAR, and disk-backed mod deletion', () => {
@@ -160,6 +284,10 @@ test('Native launcher uses valid Mojang metadata, a verified client JAR, and dis
   assert.ok(mcLauncher.includes('DownloadHttpFileViaWinInet') && mcLauncher.includes('DownloadHttpFileViaWinHttp') &&
             mcLauncher.includes('repo.maven.apache.org') && mcLauncher.includes('piston-data.mojang.com'),
     'Game libraries must retry through independent Windows HTTP stacks and official/public mirrors');
+  assert.ok(mcLauncher.includes('GetAvailableMinecraftVersions') &&
+            mcLauncher.includes('available_versions_manifest.json') &&
+            mcLauncher.includes('ParseReleaseVersionIds'),
+    'The creation form must be able to use the independently cached Mojang release list');
   assert.ok(launcherMain.includes('TriggerInstalledModFileRemove') && launcherMain.includes('Удалить'),
     'The installed-mods view must remove the exact disk file from the active container');
   assert.ok(launcherMain.includes('resolutionWidthX') && launcherMain.includes('resolutionHeightX'),
@@ -176,8 +304,9 @@ test('Native launcher supports validated offline sessions and licensed Microsoft
   assert.ok(launcherMain.includes('nickname.size() >= 3') && launcherMain.includes("ch == L'_'"),
     'Offline launch must validate a Minecraft-safe local nickname');
   assert.ok(launcherMain.includes('oauth20_authorize.srf') && launcherMain.includes('oauth20_token.srf') &&
-            launcherMain.includes('ExtractMicrosoftAuthorizationCode'),
-    'Microsoft sign-in must use the supported Live desktop authorization-code flow');
+            launcherMain.includes('ExtractMicrosoftAuthorizationCode') &&
+            launcherMain.includes('XboxLive.signin offline_access'),
+    'Microsoft sign-in must use the supported Live authorization-code flow and request Xbox/offline scopes');
   assert.ok(!launcherMain.includes('/devicecode'),
     'The unsupported Azure device-code endpoint must not block Minecraft Java sign-in');
   assert.ok(launcherMain.includes('Selecting the licensed mode') && launcherMain.includes('PromptTextInput'),
@@ -198,6 +327,88 @@ test('Native launcher supports validated offline sessions and licensed Microsoft
   assert.ok(mcLauncher.includes('finalUuid') && mcLauncher.includes('finalAccessToken') &&
             launcherMain.includes('accessTokenExpiresAt'),
     'Java launch arguments must receive real UUID/access token fields and refresh expired service sessions');
+  const launchAccountBlock = launcherMain.slice(
+    launcherMain.indexOf('static bool GetLaunchAccount'),
+    launcherMain.indexOf('static bool IsMicrosoftAccountMode'));
+  assert.ok(launchAccountBlock.includes('g_microsoftLoginAttempted.store(true)') &&
+            launchAccountBlock.includes('SetAccountStatus(error)'),
+    'A failed token refresh must remain visible in Settings and prompt the user to sign in again');
   assert.ok(!mcLauncher.includes('--userType mojang'),
     'The launcher must not hard-code the old offline mojang user type for every session');
+});
+
+test('Inaccessible library files recover to a verified per-version cache without entering classpaths stale', () => {
+  const mcLauncher = fs.readFileSync('src/cpp/minecraft_launcher.cpp', 'utf8');
+  const repairStart = mcLauncher.indexOf('static bool PrepareLibraryRepairDestination(');
+  const repairEnd = mcLauncher.indexOf('// A few networks expose Modrinth', repairStart);
+  assert.ok(repairStart >= 0 && repairEnd > repairStart, 'The library repair helper must be present');
+  const repair = mcLauncher.slice(repairStart, repairEnd);
+
+  assert.ok(repair.includes('RemoveExistingFileForReplacement') &&
+            repair.includes('ERROR_ACCESS_DENIED') &&
+            repair.includes('GetRecoveredLibraryPath') &&
+            repair.includes('IsValidLibraryArtifact(library, recoveredPath') &&
+            repair.includes('originalAttributes') &&
+            mcLauncher.includes('L"\\\\.aether-recovered\\\\libraries\\\\'),
+    'A denied canonical cleanup must use a separate recovery destination and retain access/attribute diagnostics');
+  assert.ok(mcLauncher.includes('Using verified recovery archive') &&
+            mcLauncher.includes('GetRecoveredLibraryPath(libDir, mcVersion, loader, lib.path)'),
+    'Native extraction must also fall back to a validated recovery library');
+  assert.ok(mcLauncher.includes('if (loader != L"vanilla" && loader != L"fabric")') &&
+            mcLauncher.includes('shared-cache stale artifacts excluded'),
+    'Vanilla and Fabric classpaths must use current dependencies rather than stale cached JARs');
+
+  const classpathStart = mcLauncher.indexOf('// 4. Assemble the complete Java classpath');
+  const classpath = mcLauncher.slice(classpathStart);
+  assert.ok(classpath.includes('Prioritizing verified recovery library') &&
+            !classpath.includes('CollectJarsRecursively(recoveredLibDir'),
+    'Only explicitly validated current-version recovery JARs may be used in the classpath');
+});
+
+test('Native launcher writes persistent stage-by-stage launch diagnostics and captures child output safely', () => {
+  const launcherMain = fs.readFileSync('src/cpp/launcher_main.cpp', 'utf8');
+  const mcLauncher = fs.readFileSync('src/cpp/minecraft_launcher.cpp', 'utf8');
+  const mcHeader = fs.readFileSync('src/cpp/minecraft_launcher.hpp', 'utf8');
+
+  assert.ok(launcherMain.includes('launcher.log') && launcherMain.includes('AppendLog') &&
+            launcherMain.includes('Utf8FromWide(entry)') &&
+            launcherMain.includes('native ZIP extraction=entry-wise'),
+    'Launcher diagnostics must be timestamped and retained in a durable UTF-8 log');
+  assert.ok(mcHeader.includes('onDiagnostic') && mcLauncher.includes('DescribeDownloadAttempt') &&
+            mcLauncher.includes('Content-Length mismatch') && mcLauncher.includes('FormatWin32Error'),
+    'Download logging must include transport stage, HTTP/Win32 failures, and byte-count validation');
+  assert.ok(mcLauncher.includes('RemoveExistingFileForReplacement') &&
+            mcLauncher.includes('MoveDownloadedFileIntoPlace') &&
+            mcLauncher.includes('FILE_ATTRIBUTE_READONLY') &&
+            mcLauncher.includes('SetFileAttributesW') &&
+            mcLauncher.includes('Cleared the read-only attribute before replacing') &&
+            mcLauncher.includes('.aether-recovered') &&
+            mcLauncher.includes('Prioritizing verified recovery library'),
+    'Library repair must clear read-only files, retry finalization, and use a verified alternate path when an invalid JAR cannot be replaced');
+  assert.ok(mcLauncher.includes('DetectJava(customJava, requiredJava') &&
+            mcLauncher.includes('No runnable Java installation was detected') &&
+            !mcLauncher.includes('fallback.path = L"java.exe"'),
+    'Launch must reject missing or incompatible Java instead of guessing a fake Java 17 runtime');
+  assert.ok(mcLauncher.includes('[Natives][PowerShell]') &&
+            mcLauncher.includes('ReportCapturedProcessOutput'),
+    'PowerShell native-extraction failures must include captured stderr/stdout');
+  assert.ok(mcLauncher.includes('DecodeProcessOutput') && mcLauncher.includes('[Minecraft] ') &&
+            mcLauncher.includes('if (!accumulated.empty()) emitLine(accumulated)'),
+    'Minecraft stdout/stderr must be decoded correctly and the final unterminated line must be logged');
+  assert.ok(!mcLauncher.includes('commandLineForLog') &&
+            mcLauncher.includes('account values and JVM arguments omitted from log') &&
+            mcLauncher.includes('RedactSensitiveProcessOutput') &&
+            mcLauncher.includes('AddSensitiveJvmArguments(customArgs') &&
+            mcLauncher.includes('CreateProcessW could not start Java'),
+    'Diagnostics must omit the full command line and redact account values/custom JVM arguments from captured output');
+  assert.ok(!mcLauncher.includes('L"[Account] Session profile="') &&
+            !launcherMain.includes('Signed in: " + account.username') &&
+            !launcherMain.includes('Player: " + launchAccount.username'),
+    'Persistent diagnostics must not include Microsoft profile names, UUIDs, or player nicknames');
+  assert.ok(mcLauncher.includes('const int effectiveMemoryMb = std::max(512, memoryMb)') &&
+            mcLauncher.includes('Xms=" + std::to_wstring(initialMemoryMb)'),
+    'A low custom RAM setting must no longer silently become a 4 GiB heap');
+  assert.ok(!launcherMain.includes('CreateProcessW failed!') &&
+            launcherMain.includes('CreateProcessW may not have been reached'),
+    'A failure before process creation must not be mislabeled as a CreateProcessW failure');
 });
